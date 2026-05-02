@@ -1,0 +1,8 @@
+customtkinter==5.2.2
+yt-dlp==2025.1.26
+librosa==0.10.2.post1
+numpy==1.26.4
+soundfile==0.12.1
+audioread==3.0.1
+scipy==1.13.1
+Pillow==10.4.0
