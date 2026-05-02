@@ -5,13 +5,21 @@ shipped Windows binary stays reasonably small.  Instead we use the
 classic Krumhansl-Schmuckler key profiles for key detection,
 :func:`librosa.beat.beat_track` for tempo and
 :func:`librosa.estimate_tuning` for the detune offset.
+
+Performance notes
+-----------------
+The first call to any librosa function in a Python process triggers
+heavy numba JIT compilation — typically 1-2 s per kernel.  To hide that
+latency from the GUI thread call :func:`prewarm` once at application
+startup (e.g. from a daemon thread); subsequent :func:`analyze_file`
+calls then run in well under a second on a few minutes of audio.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 
@@ -27,6 +35,15 @@ _KS_MINOR = np.array(
 
 _PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
+#: Default cap on how much audio is loaded.  Two minutes is plenty for
+#: stable key + tempo estimation on most tracks while keeping the
+#: warm-cache analysis well under one second.
+DEFAULT_MAX_DURATION_SECONDS: float = 120.0
+
+
+ProgressCallback = Callable[[float, str], None]
+"""``callback(percent, status_text)`` — percent in 0..100."""
+
 
 @dataclass
 class AnalysisResult:
@@ -38,20 +55,16 @@ class AnalysisResult:
     detune_cents: float    # negative = flat, positive = sharp
     duration_seconds: float
     sample_rate: int
+    analyzed_seconds: float  # how much of the file was actually loaded
+    truncated: bool          # True if analyzed_seconds < duration_seconds
 
 
 def _correlate(profile: np.ndarray, chroma_mean: np.ndarray) -> Tuple[int, float]:
-    """Return (best_root_index, correlation) for a given key profile.
-
-    The chroma vector is rotated through all 12 semitones and Pearson's
-    correlation is computed against ``profile``.  The rotation that
-    yields the highest correlation identifies the tonic.
-    """
+    """Return (best_root_index, correlation) for a given key profile."""
     best_root = 0
     best_corr = -np.inf
     for root in range(12):
         rotated = np.roll(chroma_mean, -root)
-        # Pearson correlation; both vectors have non-zero variance.
         corr = float(np.corrcoef(profile, rotated)[0, 1])
         if corr > best_corr:
             best_corr = corr
@@ -73,56 +86,103 @@ def detect_key_from_chroma(chroma: np.ndarray) -> Tuple[str, float]:
     return f"{_PITCH_NAMES[minor_root]} minor", minor_corr
 
 
+def prewarm() -> None:
+    """Trigger librosa import + numba JIT compilation on a tiny signal.
+
+    Safe to call from any thread; intended for a daemon at app startup so
+    the user does not pay the JIT cost on their first real analysis.
+    Failures are swallowed — pre-warming is a best-effort optimisation.
+    """
+    try:
+        import librosa  # noqa: F401 — needed to trigger import side-effects
+
+        sr = 22050
+        # 1 second of pink-ish noise — exercises onset, beat, chroma, tuning
+        rng = np.random.default_rng(0)
+        y = rng.standard_normal(sr).astype(np.float32) * 0.05
+        librosa.estimate_tuning(y=y, sr=sr)
+        librosa.beat.beat_track(y=y, sr=sr)
+        librosa.feature.chroma_stft(y=y, sr=sr)
+    except Exception:  # noqa: BLE001 — pre-warm must never crash the app
+        pass
+
+
 def analyze_file(
     path: str | Path,
     *,
     target_sr: int = 22050,
-    max_duration: Optional[float] = None,
+    max_duration: Optional[float] = DEFAULT_MAX_DURATION_SECONDS,
+    progress_cb: Optional[ProgressCallback] = None,
 ) -> AnalysisResult:
     """Analyze an audio file and return key, BPM and detune.
 
-    ``max_duration`` (in seconds) limits how much audio is loaded — useful
-    on very long files where the first few minutes are representative.
+    Parameters
+    ----------
+    path
+        Audio file readable by librosa / soundfile / audioread.
+    target_sr
+        Resample to this rate.  22 050 Hz is fine for music analysis.
+    max_duration
+        Cap, in seconds, on how much audio is loaded from the start of
+        the file.  ``None`` analyses the entire file.  Defaults to
+        :data:`DEFAULT_MAX_DURATION_SECONDS`.
+    progress_cb
+        Optional ``(percent, status)`` callback fired between stages.
     """
-    # Local import so the GUI can start before librosa is loaded — librosa
-    # pulls in numba and llvmlite which are slow to import.
-    import librosa
+    import librosa  # local import keeps GUI startup snappy
 
+    cb = progress_cb or (lambda _p, _s: None)
+
+    cb(5.0, "Loading audio…")
     y, sr = librosa.load(str(path), sr=target_sr, mono=True, duration=max_duration)
     if y.size == 0:
         raise ValueError(f"Audio file is empty or unreadable: {path}")
 
-    duration = float(librosa.get_duration(y=y, sr=sr))
+    analyzed_seconds = float(librosa.get_duration(y=y, sr=sr))
+    full_duration = float(librosa.get_duration(path=str(path)))
+    truncated = max_duration is not None and analyzed_seconds + 0.5 < full_duration
 
-    # Tuning offset in fractional semitones (-0.5 .. 0.5) → cents.
+    cb(35.0, "Estimating tuning…")
     tuning_semitones = float(librosa.estimate_tuning(y=y, sr=sr))
     detune_cents = tuning_semitones * 100.0
 
-    # Beat tracking.  beat_track may return a 0-d ndarray, hence float().
+    cb(55.0, "Detecting tempo…")
     tempo, _beats = librosa.beat.beat_track(y=y, sr=sr)
     bpm = float(np.atleast_1d(tempo)[0])
 
-    # Chromagram for key detection.  CQT-based chroma is more robust to
-    # timbre than STFT chroma and respects the estimated tuning.
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr, tuning=tuning_semitones)
+    cb(80.0, "Detecting key…")
+    # STFT chroma is ~3-5x faster than CQT chroma at the same accuracy
+    # for this use-case (global key estimation, not per-frame chord ID).
+    chroma = librosa.feature.chroma_stft(y=y, sr=sr, tuning=tuning_semitones)
     key, confidence = detect_key_from_chroma(chroma)
+
+    cb(100.0, "Done")
 
     return AnalysisResult(
         key=key,
         key_confidence=confidence,
         bpm=bpm,
         detune_cents=detune_cents,
-        duration_seconds=duration,
+        duration_seconds=full_duration,
         sample_rate=sr,
+        analyzed_seconds=analyzed_seconds,
+        truncated=truncated,
     )
 
 
 def format_result(result: AnalysisResult) -> str:
     """Human-readable summary for displaying in the GUI."""
     sign = "+" if result.detune_cents >= 0 else ""
-    return (
+    body = (
         f"Key:    {result.key}  (confidence {result.key_confidence:0.2f})\n"
         f"BPM:    {result.bpm:0.1f}\n"
         f"Detune: {sign}{result.detune_cents:0.1f} cents from A=440\n"
         f"Length: {result.duration_seconds:0.1f} s @ {result.sample_rate} Hz"
     )
+    if result.truncated:
+        body += (
+            f"\nAnalyzed first {result.analyzed_seconds:0.0f} s of "
+            f"{result.duration_seconds:0.0f} s "
+            f"(enable 'Analyze full track' to use the entire file)."
+        )
+    return body

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import customtkinter as ctk
 
+from app.analyzer import prewarm
 from app.tabs.analyze_tab import AnalyzeTab
 from app.tabs.download_tab import DownloadTab
 
@@ -20,8 +22,8 @@ class App(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"{APP_NAME} {APP_VERSION}")
-        self.geometry("780x620")
-        self.minsize(640, 520)
+        self.geometry("780x680")
+        self.minsize(640, 560)
 
         self.tabview = ctk.CTkTabview(self)
         self.tabview.pack(expand=True, fill="both", padx=12, pady=12)
@@ -37,6 +39,10 @@ class App(ctk.CTk):
             on_downloaded=self._on_downloaded,
         )
         self.download_tab.pack(expand=True, fill="both")
+
+        # Pre-warm librosa + numba JIT on a daemon thread so the user does
+        # not pay the 2-3 s cold-start cost on their first analysis.
+        threading.Thread(target=prewarm, daemon=True, name="librosa-prewarm").start()
 
     def _on_downloaded(self, mp3_path: Path) -> None:
         """Pre-fill the Analyze tab and switch to it."""
